@@ -26,6 +26,8 @@
 #include <windows.h>
 #include <signal.h>
 #endif
+#include <sys/wait.h>
+#include <fcntl.h>
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -562,6 +564,50 @@ int main(int argc, char ** argv) {
         embd_inp.push_back(decoder_start_token_id);
     }
 
+    //create bash
+    int to_bash[2];   // parent -> bash
+    int from_bash[2]; // bash -> parent
+
+    if (pipe(to_bash) == -1 || pipe(from_bash) == -1) {
+        perror("pipe");
+        return 1;
+    }
+
+    pid_t pid = fork();
+    if (pid == -1) {
+        perror("fork");
+        return 1;
+    }
+
+    if (pid == 0) {
+        // Child: bash process
+        dup2(to_bash[0], STDIN_FILENO);
+        dup2(from_bash[1], STDOUT_FILENO);
+        dup2(from_bash[1], STDERR_FILENO);
+
+        close(to_bash[1]);
+        close(from_bash[0]);
+
+        execl("/bin/bash", "bash", "--norc", "--noprofile", NULL);
+        perror("execl");
+        _exit(1);
+    }
+
+    // Parent
+    close(to_bash[0]);
+    close(from_bash[1]);
+
+    // Set non-blocking read
+    fcntl(from_bash[0], F_SETFL, O_NONBLOCK);
+
+    const std::string marker = "__END__";
+
+    // Set a known PS1 prompt so we can detect completion
+    std::string init = "export PS1=\"\"\n";
+    write(to_bash[1], init.c_str(), init.size());
+    const std::string bashMdSfx = "```bash";
+    FILE* bp = fdopen(from_bash[0], "r");
+   
     while ((n_remain != 0 && !is_antiprompt) || params.interactive) {
         // predict
         if (!embd.empty()) {
@@ -834,20 +880,56 @@ int main(int argc, char ** argv) {
                     is_interacting = false;
                 }
             }
-
+            std::string buffer;
             if ((n_past > 0 || waiting_for_first_input) && is_interacting) {
                 LOG_DBG("waiting for user input\n");
 
                 if (params.conversation_mode) {
                     LOG("\n> ");
                 }
+                std::string ostr = assistant_ss.str();
+                size_t finInd = ostr.find("final<|message|>");
+                size_t bashInd = ostr.find(bashMdSfx, finInd+15);
+                if (bashInd!=std::string::npos) {
+                   bashInd+=8;
+                   finInd = ostr.find("```", bashInd);
+                   std::string cmds=ostr.substr(bashInd,finInd-bashInd);
+                   printf("```bash\n%s```output\n",cmds.c_str());
+                      
+                   // Append marker echo to detect command completion
+                   std::string full_cmd = cmds + "\necho " + marker + "\n";
+                   write(to_bash[1], full_cmd.c_str(), full_cmd.size());
 
+                   bool done = false;
+
+                   while (!done) {
+                      char ch;
+                      ssize_t count = 0;
+                      while ((ch = fgetc(bp)) != EOF) {
+                         buffer.push_back(ch);
+                         ++count;
+                      }
+                      if (count > 0) {
+                         if (buffer.find(marker) != std::string::npos) {
+                            done = true;
+                         }
+                      } else {
+                         usleep(1000); // Avoid busy loop
+                      }
+                   }
+
+                   // Remove the marker from bashOp
+                   size_t pos = buffer.find(marker);
+                   if (pos != std::string::npos) {
+                      buffer.erase(pos);
+                   }
+                   std::cout << buffer << std::endl << "```" << std::endl;
+                }
                 if (params.input_prefix_bos) {
                     LOG_DBG("adding input prefix BOS token\n");
                     embd_inp.push_back(llama_vocab_bos(vocab));
                 }
 
-                std::string buffer;
                 if (!params.input_prefix.empty() && !params.conversation_mode) {
                     LOG_DBG("appending input prefix: '%s'\n", params.input_prefix.c_str());
                     LOG("%s", params.input_prefix.c_str());
